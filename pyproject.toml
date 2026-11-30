@@ -27,7 +27,7 @@ packages = ["src/tess_memory"]
 # The engine is pinned to an exact commit. To work on both at once, install a
 # local checkout over the pin after syncing: uv pip install -e ../../agents/tess-core
 [tool.uv.sources]
-tess-core = { git = "https://github.com/drost-ai/tess-core.git", rev = "c28e219a74156c98cb10f30f46b38bf6d2a6e191" }
+tess-core = { git = "https://github.com/drost-ai/tess-core.git", rev = "6c05ab8bba46c3847805534ede66fd0dbeca604f" }
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-xdist>=3.6", "pyyaml>=6"]
