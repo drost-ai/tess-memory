@@ -120,6 +120,11 @@ CREATE TABLE IF NOT EXISTS autobio_index_state(record_id TEXT PRIMARY KEY, revis
 CREATE TABLE IF NOT EXISTS autobio_index_errors(record_id TEXT PRIMARY KEY REFERENCES autobio_records(id) ON DELETE CASCADE,
  revision INTEGER NOT NULL,attempts INTEGER NOT NULL,error TEXT NOT NULL,retry_after REAL NOT NULL,updated REAL NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS autobio_search USING fts5(record_id UNINDEXED, body, tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS autobio_embeddings(
+ record_id TEXT PRIMARY KEY REFERENCES autobio_records(id) ON DELETE CASCADE,
+ revision INTEGER NOT NULL,
+ space TEXT NOT NULL,
+ vector BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS autobio_sources(
  id TEXT PRIMARY KEY, owner TEXT NOT NULL, agent TEXT NOT NULL, audience TEXT NOT NULL,
  generation TEXT NOT NULL, span_count INTEGER NOT NULL, metadata TEXT NOT NULL, updated REAL NOT NULL);
@@ -134,9 +139,12 @@ CREATE TABLE IF NOT EXISTS autobio_erasure_receipts(
 
 class AutobiographyStore:
     """One configured owner/agent scope; callers cannot override it in tool input."""
-    def __init__(self, path: Path, principal: PersonalPrincipal, *, clock=time.time, context_budget=6000):
+    def __init__(self, path: Path, principal: PersonalPrincipal, *, clock=time.time, context_budget=6000, embedder=None):
         self.path, self.principal, self.clock = Path(path), principal, clock
         self.context_budget=context_budget
+        self._embedder_source = embedder
+        self._resolved_embedder = None
+        self._embedder_failed = False
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.touch(mode=0o600, exist_ok=True)
         self.db = sqlite3.connect(self.path, timeout=10, isolation_level=None, check_same_thread=False)
@@ -402,6 +410,20 @@ class AutobiographyStore:
         from .autobiography_index import index_record
         return index_record(self,record_id)
 
+    def _resolve_embedder(self):
+        if self._embedder_source is None or self._embedder_failed:
+            return None
+        if self._resolved_embedder is not None:
+            return self._resolved_embedder
+        try:
+            self._resolved_embedder = self._embedder_source() if callable(self._embedder_source) else self._embedder_source
+            return self._resolved_embedder
+        except Exception as exc:  # noqa: BLE001 — degrade cleanly to lexical search
+            import sys
+            print(f"[autobiography] embedder unavailable ({exc}); using lexical search", file=sys.stderr)
+            self._embedder_failed = True
+            return None
+
     def index_status(self, *, limit=20):
         from .autobiography_index import index_status
         return index_status(self,limit=limit)
@@ -411,18 +433,8 @@ class AutobiographyStore:
         return repair_index(self,**options)
 
     def search(self, query, *, segment=None, limit=12):
-        tokens=re.findall(r'\w+',str(query),flags=re.UNICODE)[:16]
-        if not tokens:return {'records':[],'mode':'lexical','index':self.index_status()}
-        expression=' OR '.join('"'+t+'"' for t in tokens)
-        p=self.principal
-        with self.transaction(write=False):
-            audience, args = p.audience_sql('r')
-            rows=self.db.execute(f'''SELECT r.id FROM autobio_search f JOIN autobio_records r ON r.id=f.record_id
-                JOIN autobio_index_state i ON i.record_id=r.id AND i.revision=r.revision
-                WHERE autobio_search MATCH ? AND r.owner=? AND r.agent=? AND {audience} AND r.state='active'
-                AND (? IS NULL OR r.segment=?) ORDER BY rank,r.id LIMIT ?''',
-                (expression,p.owner,p.agent,*args,segment,segment,max(1,min(int(limit),50)))).fetchall()
-            return {'records':[self._get(r[0]) for r in rows],'mode':'lexical','index':self.index_status()}
+        from .autobiography_index import search_records
+        return search_records(self, query, segment=segment, limit=limit)
 
     def export(self):
         self.principal.require('operator','author')
@@ -477,6 +489,7 @@ class AutobiographyStore:
                     if record_id in {r['record_id'] for r in json.loads(row['context_manifest']).get('records',[])}:
                         self.db.execute('DELETE FROM autobio_shadow_proposals WHERE cycle_id=?',(row['id'],))
             self.db.execute('DELETE FROM autobio_search WHERE record_id=?',(record_id,))
+            self.db.execute('DELETE FROM autobio_embeddings WHERE record_id=?',(record_id,))
             self.db.execute('DELETE FROM autobio_index_state WHERE record_id=?',(record_id,))
             self.db.execute('DELETE FROM autobio_records WHERE id=?',(record_id,))
             receipt=uuid.uuid4().hex

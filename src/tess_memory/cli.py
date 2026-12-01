@@ -300,6 +300,31 @@ def cmd_dreams(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_autobio_embed(args: argparse.Namespace) -> int:
+    """Embed active personal autobiography records missing current vectors."""
+    from .autobiography import AutobiographyStore
+    from .autobiography_index import embed_records
+    from .embed import make_embedder
+
+    if not CONFIG.personal.enabled:
+        print(json.dumps({"ok": False, "error": "personal memory is disabled"}))
+        return 2
+    CONFIG.ensure_dirs()
+    principal = CONFIG.personal.principal(role="operator", session_id="autobio-embed")
+    store = AutobiographyStore(CONFIG.db_path, principal, context_budget=CONFIG.personal.context_budget)
+    try:
+        stats = embed_records(
+            store,
+            make_embedder(CONFIG),
+            record_ids=args.record_id or None,
+            batch_size=args.batch_size,
+        )
+        print(json.dumps({"ok": True, **stats}, ensure_ascii=False))
+    finally:
+        store.close()
+    return 0
+
+
 def cmd_reconcile_attribution(args: argparse.Namespace) -> int:
     """Repair stored project metadata without constructing models."""
     from .attribution import reconcile_project_attribution
@@ -634,6 +659,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--limit", type=int, default=50, help="search: max dreams to print (default 50)")
     p.add_argument("--project", help="search: only dreams filed under this project")
     p.set_defaults(fn=cmd_dreams)
+
+    p = sub.add_parser("autobio-embed", help="Embed active personal autobiography records missing current semantic vectors")
+    p.add_argument("--record-id", action="append", help="embed only specific record_id(s); omit to backfill all active records")
+    p.add_argument("--batch-size", type=int, default=32, help="embedding batch size (default 32)")
+    p.set_defaults(fn=cmd_autobio_embed)
 
     p = sub.add_parser("ingest", help="Ingest new/changed session transcripts")
     p.add_argument("--limit", type=int, default=None, help="max sessions to process")

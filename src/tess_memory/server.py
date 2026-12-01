@@ -761,7 +761,7 @@ def initialize() -> None:
     global _personal_registered
     if CONFIG.personal.enabled and not _personal_registered:
         from .autobiography_server import register_personal_tools
-        register_personal_tools(mcp, CONFIG)
+        register_personal_tools(mcp, CONFIG, embedder=_get_embedder)
         _personal_registered = True
 
 
