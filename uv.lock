@@ -1346,7 +1346,7 @@ wheels = [
 [[package]]
 name = "tess-core"
 version = "0.1.0"
-source = { git = "https://github.com/drost-ai/tess-core.git?rev=6c05ab8bba46c3847805534ede66fd0dbeca604f#6c05ab8bba46c3847805534ede66fd0dbeca604f" }
+source = { git = "https://github.com/drost-ai/tess-core.git?rev=3539dd8db168a1527bddf9443dcb0817bee9a0ca#3539dd8db168a1527bddf9443dcb0817bee9a0ca" }
 
 [package.optional-dependencies]
 chatgpt-account = [
@@ -1383,7 +1383,7 @@ requires-dist = [
     { name = "mcp", specifier = ">=1.2" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "sentence-transformers", specifier = ">=3.0" },
-    { name = "tess-core", extras = ["chatgpt-account", "desktop-credentials"], git = "https://github.com/drost-ai/tess-core.git?rev=6c05ab8bba46c3847805534ede66fd0dbeca604f" },
+    { name = "tess-core", extras = ["chatgpt-account", "desktop-credentials"], git = "https://github.com/drost-ai/tess-core.git?rev=3539dd8db168a1527bddf9443dcb0817bee9a0ca" },
 ]
 
 [package.metadata.requires-dev]
