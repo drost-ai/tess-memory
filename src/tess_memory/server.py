@@ -78,6 +78,9 @@ Planning plane contract:
   (search_memory level='image'), each by the detailed description written for
   it; a result gives the image's id and the path of its file, and get_session
   lists the images sent in a session.
+- Dream explorations recorded by an agent's background Dream Cycles are
+  searchable too (search_memory level='dream'); call dream_get(dream_id) to
+  read the complete markdown writeup, provenance, and sources for any dream.
 
 Workflow: list_projects to discover slugs; get_project_context for orientation;
 search_memory for specifics (write SELF-CONTAINED queries — you have the
@@ -193,7 +196,9 @@ def search_memory(
         "'project' = rolling project profiles; 'plan' = authored plan items "
         "(vision/epics/slices/tasks/notes); 'image' = images people sent, each "
         "by the detailed description written for it, with the image's id, the "
-        "path of its file and the session it was sent in. Omit to search all levels."
+        "path of its file and the session it was sent in; "
+        "'dream' = background Dream Cycle explorations and research notes "
+        "(call dream_get(dream_id) to read the full writeup). Omit to search all levels."
     ))] = None,
     kind: Annotated[str | None, Field(description=(
         "Memory-kind filter (applies to level='memory'): decision | fact | "
@@ -235,6 +240,10 @@ def search_memory(
     with level='image': describe what would be visible, since descriptions
     never name people or places. A result gives the image's id and the path
     of its file; open the path with a file-reading tool to look at it.
+
+    To find background Dream Cycle explorations and research notes, search
+    with level='dream' (or across all levels), then call dream_get(dream_id)
+    for the complete untruncated writeup and sources.
     """
     project = to_slug(project) if project else None
     if mode not in {"auto", "static", "agentic"}:
@@ -375,14 +384,42 @@ def get_session(
             f"- image {i['ref']}" + (f" | {i['name']}" if i['name'] else "") + (f" | {i['path']}" if i['path'] else "")
             + f"\n  {' '.join(i['description'].split())[:280]}" for i in images
         )
+    dreams = store.dreams_for_session(session_id)
+    dream_lines = ""
+    if dreams:
+        dream_lines = f"\n\n## Dreams linked to this session ({len(dreams)})\n" + "\n".join(
+            f"- dream {d['ref']} | {d['status']} | {d['title']}\n  {d['gist'] or ' '.join(d['body'].split())[:240]}"
+            for d in dreams
+        )
     return (
         f"# {s['title']}\n"
         f"Project: {s['project']} | {(s['started_at'] or '')[:16]} → {(s['ended_at'] or '')[:16]}"
         f" | branch: {s['git_branch'] or '-'}{parent}\n{freshness}\n\n"
         f"## Summary\n{s['summary']}\n\n"
         f"## Outcome\n{s['outcome']}\n\n"
-        f"## Memories\n{mem_lines}{image_lines}"
+        f"## Memories\n{mem_lines}{image_lines}{dream_lines}"
     )
+
+
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
+def dream_get(
+    dream_id: Annotated[str, Field(description=(
+        "Stable dream_id slug, exactly as shown in [D] Recently dreamt or "
+        "search_memory(level='dream') results."
+    ))],
+) -> str:
+    """Read one Dream Cycle exploration in full: complete markdown findings, provenance, live status, and sources."""
+    from . import dreams
+
+    dream = dreams.get_dream(_get_store(), dream_id)
+    if dream is None:
+        return f"No dream record '{dream_id}'."
+    return dreams.format_dream(dream)
 
 
 @mcp.tool(annotations=ToolAnnotations(

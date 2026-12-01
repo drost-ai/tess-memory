@@ -109,6 +109,8 @@ def hit_freshness(store, row, cfg=None):
         return {'status': 'authored_plan', 'updated_at': row['ts']}
     if row['level'] == 'image':
         return {'status': 'recorded_image', 'updated_at': row['ts']}
+    if row['level'] == 'dream':
+        return {'status': 'recorded_dream', 'updated_at': row['ts']}
     return {'status': 'unknown'}
 
 

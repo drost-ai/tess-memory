@@ -40,6 +40,9 @@ It may also hold image records (level 'image'): images people sent, each as
 a detailed description of what is visible, with the image's id, the path of
 its file and the session it was sent in. Descriptions never name people or
 places; who and where come from the session.
+It may also hold dream records (level 'dream'): first-person explorations and
+research notes the agent wrote during background Dream Cycles, each linked to
+its dream_id (readable in full with dream_get) and origin session.
 
 Each round, reply with ONLY a JSON object — one of:
   {"action": "search", "queries": ["...", "..."]}

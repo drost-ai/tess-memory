@@ -92,7 +92,8 @@ CREATE TABLE IF NOT EXISTS memories(
     ts TEXT,
     tags TEXT DEFAULT '[]',
     plan_id INTEGER,           -- links a level='plan' mirror row to plan_items.id
-    image_ref TEXT             -- links a level='image' mirror row to image_records.ref
+    image_ref TEXT,            -- links a level='image' mirror row to image_records.ref
+    dream_ref TEXT             -- links a level='dream' mirror row to dream_records.ref
 );
 CREATE INDEX IF NOT EXISTS idx_memories_session ON memories(session_id);
 CREATE INDEX IF NOT EXISTS idx_memories_level ON memories(level);
@@ -149,6 +150,28 @@ CREATE TABLE IF NOT EXISTS image_records(
     updated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_image_records_session ON image_records(session_id);
+-- Dream explorations an agent's host records from background Dream Cycles.
+-- Authored, not derived from a transcript: one row per dream exploration,
+-- mirrored into the retrieval index (level='dream') so search_memory finds it.
+CREATE TABLE IF NOT EXISTS dream_records(
+    ref TEXT PRIMARY KEY,                 -- stable dream_id slug
+    project TEXT,
+    title TEXT NOT NULL,
+    gist TEXT NOT NULL DEFAULT '',        -- 1-2 sentence summary for [D] pointer index
+    body TEXT NOT NULL,                   -- full untruncated first-person markdown writeup
+    topic_origin TEXT,
+    question TEXT,
+    origin_session_id TEXT,
+    dream_session_id TEXT,
+    importance TEXT NOT NULL DEFAULT 'normal',
+    status TEXT NOT NULL DEFAULT 'unshared', -- unshared | shared | retired
+    sources TEXT NOT NULL DEFAULT '[]',   -- JSON list of {title, url}
+    owner_user TEXT,
+    created_at TEXT,
+    updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_dream_records_status ON dream_records(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dream_records_origin ON dream_records(origin_session_id);
 CREATE TABLE IF NOT EXISTS plan_events(
     id INTEGER PRIMARY KEY,
     item_id INTEGER NOT NULL REFERENCES plan_items(id),
@@ -257,6 +280,7 @@ class MemoryRow:
     vector: np.ndarray | None = None
     plan_id: int | None = None  # set on level='plan' mirror rows
     image_ref: str | None = None  # set on level='image' mirror rows
+    dream_ref: str | None = None  # set on level='dream' mirror rows
     owner_user: str | None = None   # None = the instance default owner
     visibility: str | None = None   # None = the policy default for level/kind
 
@@ -345,6 +369,9 @@ class MemoryStore:
         if "image_ref" not in mcols:
             self.db.execute("ALTER TABLE memories ADD COLUMN image_ref TEXT")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_memories_image ON memories(image_ref)")
+        if "dream_ref" not in mcols:
+            self.db.execute("ALTER TABLE memories ADD COLUMN dream_ref TEXT")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_memories_dream ON memories(dream_ref)")
         pcols = {r["name"] for r in self.db.execute("PRAGMA table_info(plan_items)")}
         if "status_at" not in pcols:
             self.db.execute("ALTER TABLE plan_items ADD COLUMN status_at TEXT")
@@ -651,9 +678,9 @@ class MemoryStore:
         for r in rows:
             cur = self.db.execute(
                 "INSERT INTO memories(session_id, project, level, kind, content, "
-                "importance, ts, tags, plan_id, image_ref, owner_user, visibility) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "importance, ts, tags, plan_id, image_ref, dream_ref, owner_user, visibility) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (r.session_id, r.project, r.level, r.kind, r.content,
-                 r.importance, r.ts, json.dumps(r.tags), r.plan_id, r.image_ref, r.owner_user, r.visibility),
+                 r.importance, r.ts, json.dumps(r.tags), r.plan_id, r.image_ref, r.dream_ref, r.owner_user, r.visibility),
             )
             mid = cur.lastrowid
             ids.append(mid)
@@ -879,6 +906,151 @@ class MemoryStore:
                 self.set_meta("embedder", descriptor)
             self.db.execute("INSERT OR REPLACE INTO embeddings(memory_id, vector) VALUES(?,?)",
                             (row["id"], vector.astype(np.float32).tobytes()))
+            self._emb_cache = None
+            return True
+
+    # ---------------- dream records ----------------
+
+    def _dream_where(self, alias: str = "d") -> tuple[str, list]:
+        if not self.restricted:
+            return "", []
+        sql, args = session_access_sql(self.principal, self.default_owner(), alias)
+        return " AND " + sql, args
+
+    def dream_upsert(
+        self,
+        *,
+        ref: str,
+        project: str | None,
+        title: str,
+        gist: str,
+        body: str,
+        topic_origin: str | None,
+        question: str | None,
+        origin_session_id: str | None,
+        dream_session_id: str | None,
+        importance: str,
+        status: str,
+        sources: list[dict],
+        now: str,
+    ) -> None:
+        self.db.execute(
+            "INSERT INTO dream_records(ref, project, title, gist, body, topic_origin, question,"
+            " origin_session_id, dream_session_id, importance, status, sources, owner_user, created_at, updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(ref) DO UPDATE SET project=excluded.project, title=excluded.title,"
+            " gist=excluded.gist, body=excluded.body, topic_origin=excluded.topic_origin,"
+            " question=excluded.question, origin_session_id=excluded.origin_session_id,"
+            " dream_session_id=excluded.dream_session_id, importance=excluded.importance,"
+            " status=excluded.status, sources=excluded.sources, updated_at=excluded.updated_at",
+            (
+                ref,
+                project,
+                title,
+                gist,
+                body,
+                topic_origin,
+                question,
+                origin_session_id,
+                dream_session_id,
+                importance,
+                status,
+                json.dumps(sources, ensure_ascii=False),
+                self.writer(),
+                now,
+                now,
+            ),
+        )
+
+    def dream_get(self, ref: str) -> sqlite3.Row | None:
+        access, args = self._dream_where("d")
+        return self.db.execute(
+            f"SELECT d.* FROM dream_records d WHERE d.ref=?{access}", (ref, *args)
+        ).fetchone()
+
+    def dream_list(
+        self,
+        *,
+        project: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[sqlite3.Row]:
+        access, args = self._dream_where("d")
+        clauses = ["1=1"]
+        qargs: list = []
+        if project:
+            clauses.append("d.project=?")
+            qargs.append(project)
+        if status:
+            clauses.append("d.status=?")
+            qargs.append(status)
+        qargs.extend(args)
+        qargs.append(max(1, int(limit)))
+        return self.db.execute(
+            f"SELECT d.* FROM dream_records d WHERE {' AND '.join(clauses)}{access}"
+            " ORDER BY d.updated_at DESC, d.ref LIMIT ?",
+            qargs,
+        ).fetchall()
+
+    def dreams_for_session(self, session_id: str) -> list[sqlite3.Row]:
+        access, args = self._dream_where("d")
+        return self.db.execute(
+            f"SELECT d.* FROM dream_records d WHERE (d.origin_session_id=? OR d.dream_session_id=?){access}"
+            " ORDER BY d.updated_at DESC, d.ref",
+            (session_id, session_id, *args),
+        ).fetchall()
+
+    def dream_set_status(self, ref: str, status: str, now: str) -> bool:
+        if self.dream_get(ref) is None:
+            return False
+        return (
+            self.db.execute(
+                "UPDATE dream_records SET status=?, updated_at=? WHERE ref=?",
+                (status, now, ref),
+            ).rowcount
+            > 0
+        )
+
+    def dream_delete(self, ref: str) -> bool:
+        """Remove a dream record and its retrieval-index row."""
+        if self.restricted and self.dream_get(ref) is None:
+            return False
+        self._delete_memory_ids(
+            [r["id"] for r in self.db.execute("SELECT id FROM memories WHERE dream_ref=?", (ref,))]
+        )
+        return self.db.execute("DELETE FROM dream_records WHERE ref=?", (ref,)).rowcount > 0
+
+    def replace_dream_mirror(self, ref: str, row: MemoryRow) -> None:
+        """Keep exactly one retrieval-index row (level='dream') per dream record."""
+        self._delete_memory_ids(
+            [r["id"] for r in self.db.execute("SELECT id FROM memories WHERE dream_ref=?", (ref,))]
+        )
+        row.dream_ref = ref
+        if row.owner_user is None:
+            row.owner_user = self.writer()
+        self.add_memories([row])
+
+    def attach_dream_embedding(
+        self, ref: str, expected: MemoryRow, vector: np.ndarray, descriptor: str
+    ) -> bool:
+        """Attach an embedding only if the indexed text is still the one that
+        was embedded: a concurrent replacement must not get the old vector."""
+        with self.write_transaction():
+            row = self.db.execute(
+                "SELECT id, content FROM memories WHERE dream_ref=? AND level='dream'",
+                (ref,),
+            ).fetchone()
+            if row is None or row["content"] != expected.content:
+                return False
+            current = self.get_meta("embedder")
+            if current is not None and not same_vector_space(current, descriptor):
+                raise ValueError("dream embedding model differs from the memory store")
+            if current is None:
+                self.set_meta("embedder", descriptor)
+            self.db.execute(
+                "INSERT OR REPLACE INTO embeddings(memory_id, vector) VALUES(?,?)",
+                (row["id"], vector.astype(np.float32).tobytes()),
+            )
             self._emb_cache = None
             return True
 

@@ -246,6 +246,60 @@ def cmd_images(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_dreams(args: argparse.Namespace) -> int:
+    """For a host that runs Dream Cycles: apply dream operations (JSON lines on
+    stdin) or search recorded dreams."""
+    from . import dreams
+    from .embed import make_embedder
+    from .store import MemoryStore
+
+    if args.action == "search":
+        from . import retrieval
+
+        if not (args.query or "").strip():
+            print("dreams search needs a query", file=sys.stderr)
+            return 2
+        CONFIG.ensure_dirs()
+        store = MemoryStore(CONFIG.db_path)
+        try:
+            hits = retrieval.search(
+                store,
+                make_embedder(CONFIG),
+                args.query,
+                project=args.project,
+                levels=("dream",),
+                limit=max(1, min(args.limit, 500)),
+                expand_chunks=False,
+            )
+            for hit in hits:
+                print(json.dumps({"ref": hit.get("dream_ref"), "score": hit["score"]}), flush=True)
+        finally:
+            store.close()
+        return 0
+
+    operations = []
+    for number, line in enumerate(sys.stdin, 1):
+        if not line.strip():
+            continue
+        try:
+            operations.append(json.loads(line))
+        except ValueError:
+            print(json.dumps({"ref": None, "ok": False, "error": f"line {number} is not JSON"}))
+            return 2
+    CONFIG.ensure_dirs()
+    store = MemoryStore(CONFIG.db_path)
+    try:
+        needs_embedder = any(
+            isinstance(op, dict) and op.get("op") == "record" for op in operations
+        )
+        embedder = make_embedder(CONFIG) if needs_embedder else None
+        for result in dreams.apply(store, embedder, operations):
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+    finally:
+        store.close()
+    return 0
+
+
 def cmd_reconcile_attribution(args: argparse.Namespace) -> int:
     """Repair stored project metadata without constructing models."""
     from .attribution import reconcile_project_attribution
@@ -574,6 +628,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--project", help="search: only images filed under this project")
     p.set_defaults(fn=cmd_images)
 
+    p = sub.add_parser("dreams", help="For a host that runs Dream Cycles: record, update status, remove, or search dreams")
+    p.add_argument("action", choices=["apply", "search"], help="apply: JSON-line operations on stdin (record, status, remove). search: print matching dreams")
+    p.add_argument("query", nargs="?", help="search: what to look for")
+    p.add_argument("--limit", type=int, default=50, help="search: max dreams to print (default 50)")
+    p.add_argument("--project", help="search: only dreams filed under this project")
+    p.set_defaults(fn=cmd_dreams)
+
     p = sub.add_parser("ingest", help="Ingest new/changed session transcripts")
     p.add_argument("--limit", type=int, default=None, help="max sessions to process")
     p.add_argument("--no-llm", action="store_true", help="extractive-only (no LLM calls)")
@@ -618,7 +679,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("query")
     p.add_argument("--project", default=None)
     p.add_argument("--level", default=None,
-                   choices=["chunk", "memory", "session", "digest", "project", "plan"])
+                   choices=["chunk", "memory", "session", "digest", "project", "plan", "image", "dream"])
     p.add_argument("--limit", type=int, default=None,
                    help="max results (default: search.evidence_limit for agentic, "
                         "retrieval.default_limit for static)")
