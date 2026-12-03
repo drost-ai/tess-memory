@@ -482,7 +482,7 @@ class MemoryStore:
                 self.db.execute("UPDATE memories SET project=?,importance=?,ts=?,owner_user=COALESCE(?,owner_user) WHERE id=?",
                                 (row.project, row.importance, row.ts, row.owner_user, old['id']))
                 if old['vector'] is None and row.vector is not None:
-                    self.db.execute("INSERT INTO embeddings VALUES (?,?)", (old['id'], row.vector.astype(np.float32).tobytes()))
+                    self.db.execute("INSERT INTO embeddings VALUES (?,?)", (old['id'], self._encode_vectors([row.vector])[0]))
                     self._emb_cache = None
             else:
                 additions.append(row)
@@ -673,9 +673,32 @@ class MemoryStore:
         if ids:
             self._emb_cache = None
 
+    def _encode_vectors(self, vectors: list[np.ndarray | None]) -> list[bytes | None]:
+        """Encode vectors for the embeddings table, refusing any that search
+        could not compare with the ones already stored: a single vector of
+        another size makes every search that reaches it fail."""
+        stored = self.db.execute("SELECT length(vector) FROM embeddings LIMIT 1").fetchone()
+        expected = stored[0] if stored else None
+        blobs: list[bytes | None] = []
+        for vector in vectors:
+            if vector is None:
+                blobs.append(None)
+                continue
+            value = np.asarray(vector, dtype=np.float32)
+            if value.ndim != 1 or not len(value) or not np.isfinite(value).all():
+                raise ValueError("refusing to store an invalid vector")
+            if expected is None:
+                expected = value.nbytes
+            elif value.nbytes != expected:
+                raise ValueError(f"refusing to store a {len(value)}-dimension vector: "
+                                 f"this store's vectors have {expected // value.itemsize} dimensions")
+            blobs.append(value.tobytes())
+        return blobs
+
     def add_memories(self, rows: list[MemoryRow]) -> list[int]:
         ids = []
-        for r in rows:
+        blobs = self._encode_vectors([r.vector for r in rows])  # before any row is written
+        for r, blob in zip(rows, blobs, strict=True):
             cur = self.db.execute(
                 "INSERT INTO memories(session_id, project, level, kind, content, "
                 "importance, ts, tags, plan_id, image_ref, dream_ref, owner_user, visibility) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -684,10 +707,10 @@ class MemoryStore:
             )
             mid = cur.lastrowid
             ids.append(mid)
-            if r.vector is not None:
+            if blob is not None:
                 self.db.execute(
                     "INSERT OR REPLACE INTO embeddings(memory_id, vector) VALUES(?,?)",
-                    (mid, r.vector.astype(np.float32).tobytes()),
+                    (mid, blob),
                 )
         if rows:
             self._emb_cache = None
@@ -856,7 +879,7 @@ class MemoryStore:
             if current is None:
                 self.set_meta("embedder", descriptor)
             self.db.execute("INSERT OR REPLACE INTO embeddings(memory_id, vector) VALUES(?,?)",
-                            (row["id"], vector.astype(np.float32).tobytes()))
+                            (row["id"], self._encode_vectors([vector])[0]))
             self._emb_cache = None
             return True
 
@@ -905,7 +928,7 @@ class MemoryStore:
             if current is None:
                 self.set_meta("embedder", descriptor)
             self.db.execute("INSERT OR REPLACE INTO embeddings(memory_id, vector) VALUES(?,?)",
-                            (row["id"], vector.astype(np.float32).tobytes()))
+                            (row["id"], self._encode_vectors([vector])[0]))
             self._emb_cache = None
             return True
 
@@ -1049,7 +1072,7 @@ class MemoryStore:
                 self.set_meta("embedder", descriptor)
             self.db.execute(
                 "INSERT OR REPLACE INTO embeddings(memory_id, vector) VALUES(?,?)",
-                (row["id"], vector.astype(np.float32).tobytes()),
+                (row["id"], self._encode_vectors([vector])[0]),
             )
             self._emb_cache = None
             return True

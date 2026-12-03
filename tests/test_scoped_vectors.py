@@ -51,6 +51,33 @@ class ScopedVectorTests(unittest.TestCase):
         with self.store.read_snapshot() as cacheable:
             return self.store.semantic_candidates(self.query, limit=10, cacheable=cacheable, batch_rows=7, **kw)
 
+    def test_a_vector_search_could_not_compare_is_never_stored(self):
+        good = self.add(vector=self.query)
+        for bad in (np.ones(4, dtype=np.float32), np.full(8, np.nan, dtype=np.float32), np.ones((1, 8), dtype=np.float32)):
+            with self.assertRaisesRegex(ValueError, 'refusing to store'):
+                self.add(vector=bad)
+            self.other.commit()
+        # Refused before anything was written, so no row is left without its vector.
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM memories').fetchone()[0], 1)
+        self.assertEqual(list(self.candidates()), [good])
+
+    def test_the_first_vectors_of_a_store_must_agree_with_each_other(self):
+        rows = [MemoryRow(project='p', level='memory', kind='fact', content=str(n), vector=np.ones(n, dtype=np.float32))
+                for n in (8, 4)]
+        with self.assertRaisesRegex(ValueError, 'refusing to store a 4-dimension vector'):
+            self.other.add_memories(rows)
+        self.assertEqual(self.other.db.execute('SELECT COUNT(*) FROM memories').fetchone()[0], 0)
+
+    def test_replacing_session_rows_refuses_a_vector_of_another_size(self):
+        self.add(vector=self.query)
+        row = MemoryRow(session_id='s', project='p', level='memory', kind='fact', content='kept')
+        self.other.db.execute("INSERT INTO sessions(id, project) VALUES('s', 'p')")
+        self.other.add_memories([row])
+        self.other.commit()
+        with self.assertRaisesRegex(ValueError, 'refusing to store'):
+            self.other.replace_session_rows('s', [replace(row, vector=np.ones(4, dtype=np.float32))])
+        self.other.db.rollback()
+
     def test_streaming_matches_exact_full_matrix_and_respects_memory_bound(self):
         for _ in range(101):
             self.add()
