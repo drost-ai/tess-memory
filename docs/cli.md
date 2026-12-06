@@ -87,8 +87,10 @@ tess-memory serve --user ana    # bind this server to one user
 | `reconcile-attribution` | Move sessions to the right project after a configuration change. No model calls. |
 | `reembed` | Move the store to the embedding model the settings name, in place. Resumable; nothing is distilled again. |
 | `redistil` | Distil chosen sessions again with the current model and prompts. The only thing that redoes published memory. |
+| `forget <project>` | Remove a project from memory for good: its sessions and everything learned from them. No model calls. See [Deleting](privacy.md#deleting). |
 
-Both show what they would do and change nothing until you add `--yes`.
+`reembed` and `redistil` show what they would do and change nothing until you add `--yes`.
+`forget` does nothing without `--yes`, and there is no undo.
 
 `reconcile-attribution --dry-run` reports what would move.
 

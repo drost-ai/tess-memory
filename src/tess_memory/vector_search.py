@@ -26,7 +26,11 @@ class ScopedVectorSearch:
             return None
         scope = 'P:' + project if project else 'G'
         row = store.db.execute('SELECT revision FROM vector_scope_versions WHERE scope=?', (scope,)).fetchone()
-        return row[0] if row else 0
+        # Forgetting a project removes its scope, so its count starts again if the project is
+        # ever seen again. The generation, which every forgetting advances, keeps an entry
+        # cached before from being taken for the new one.
+        generation = store.db.execute("SELECT value FROM meta WHERE key='vector_scope_generation'").fetchone()
+        return (row[0] if row else 0, generation[0] if generation else None)
 
     def search(self, store, vector, *, limit, project=None, levels=None, kinds=None,
                after=None, before=None, cacheable=True, cache_bytes=64 * 1024 * 1024, batch_rows=512):

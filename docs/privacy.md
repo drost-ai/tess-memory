@@ -83,7 +83,33 @@ tools or coding search. See [Personal memory](personal-memory.md).
 
 - **Everything**: delete the store directory.
 - **A source**: remove it from the settings file. Its existing memories stay until you
-  delete the store or the sessions.
+  delete the store or forget its projects.
+- **A project**: `tess-memory forget <project> --yes`. It removes the project's sessions and
+  everything learned from them: chunks, memories and summaries with their vectors and
+  search entries, the project's profile, the images and dreams recorded for it, the record
+  of its source files, and what the two caches beside the store kept of it (the parsed
+  source files, the model results held for its sessions, the vectors of its text). A weekly
+  digest that covered one of its sessions is removed and written again from what is left at
+  the next refresh. No model is called.
+
+  Deleting a row only frees its place in a SQLite file: the bytes stay until something
+  writes over them. So the store and its two caches are then written again from what is
+  left in them (the search index merged, each database vacuumed, each write-ahead log
+  emptied), and after that the material is not in the files at all. This takes about as
+  long as copying the store and needs that much free space meanwhile; `--no-scrub` leaves
+  it out. Exit code 1 means try again: an ingestion had the store, or something was reading
+  it at that moment and the files could not be written again (the project is forgotten by
+  then; the same command finishes the scrub).
+
+  Three things it leaves, on purpose. The **source files** are yours: while they are still
+  under a configured source, the next ingestion reads them in again, so remove them or the
+  source as well. The **plan** is authored, not learned: a project's plan items stay (the
+  result says how many). And a **model result that no published session holds** (a session
+  that was cut short before it was published leaves these) cannot be traced to a project;
+  it goes when the cache is next pruned, or at once with `--unpinned`, which drops every
+  such result in the store and makes unfinished sessions pay for theirs again.
+
+  A host that embeds Tess Memory calls `tess_memory.forget.forget_project` for the same.
 - **The plan**: items are retired with a status, not deleted, by design. To remove the
   history entirely, delete the store.
 

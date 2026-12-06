@@ -620,6 +620,34 @@ def cmd_users(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_forget(args: argparse.Namespace) -> int:
+    from .forget import forget_project
+    from .locks import IngestionBusy
+    from .store import MemoryStore
+
+    if not args.yes:
+        print("error: this removes the project from memory for good; say --yes to go ahead", file=sys.stderr)
+        return 2
+    CONFIG.ensure_dirs()
+    store = MemoryStore(CONFIG.db_path)
+    try:
+        result = forget_project(CONFIG, store, _to_slug(args.project), scrub=not args.no_scrub, unpinned=args.unpinned)
+    except IngestionBusy as exc:
+        print(f"error: {exc}; try again when it has finished", file=sys.stderr)
+        return 1
+    except (PermissionError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        store.close()
+    print(json.dumps(result, indent=2))
+    if not args.no_scrub and not result["scrubbed"]:
+        print("the project is forgotten, but the files could not be written again just now (something was reading "
+              "the store); run the same command again to finish", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="tess-memory")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -723,6 +751,15 @@ def main(argv: list[str] | None = None) -> int:
                         "(slugs start with '-'; pass them after '--')")
     p.add_argument("--all", action="store_true", help="include done/dropped items")
     p.set_defaults(fn=cmd_plan)
+
+    p = sub.add_parser("forget", help="Remove a project from memory: its sessions and everything learned from them")
+    p.add_argument("project", help="Project slug, or its absolute path")
+    p.add_argument("--yes", action="store_true", help="Go ahead: there is no undo")
+    p.add_argument("--no-scrub", action="store_true",
+                   help="Delete the rows and leave the files as they are (the bytes stay in them until they are next written over)")
+    p.add_argument("--unpinned", action="store_true",
+                   help="Also drop every cached model result that no published session holds (unfinished sessions pay for theirs again)")
+    p.set_defaults(fn=cmd_forget)
 
     p = sub.add_parser("status", help="Show store statistics")
     p.set_defaults(fn=cmd_status)

@@ -666,6 +666,116 @@ class MemoryStore:
         ids = [r["id"] for r in self.db.execute(q, args)]
         self._delete_memory_ids(ids)
 
+    def forget_project(self, project: str) -> dict:
+        """Remove everything this database holds that was learned from one project.
+
+        In one transaction: the project's sessions; every row made from them
+        (chunks, memories, summaries) with its vector and search entry; the
+        project's profile; the images and dreams recorded for it; the record of
+        its source files; and its bookkeeping (pending refresh, vector scope).
+        A weekly digest is written from the sessions of every project in its
+        week, so each digest that covered a forgotten session is removed and
+        queued: the next refresh writes it again from what is left.
+
+        The plan is authored, not learned, and is never deleted: a project that
+        has plan items keeps them, their search entries and its ``projects`` row.
+
+        This is the database's part. The reader state and model results cached
+        beside it hold the same material; ``forget.forget_project`` clears both,
+        under the ingestion lock, and is what a host should call. The result
+        carries what that needs: ``sources`` (path, session, source type), and
+        the text (``contents``) and the ``vectors`` of the rows that were removed.
+        """
+        project = (project or "").strip()
+        if not project:
+            raise ValueError("project is required")
+        if self.restricted:
+            raise PermissionError("forgetting a project removes every user's sessions in it: only the store's owner may")
+        with self.write_transaction():
+            sessions = self.db.execute("SELECT id, ended_at, source_path FROM sessions WHERE project=?", (project,)).fetchall()
+            session_ids = [row["id"] for row in sessions]
+            weeks = sorted({week for row in sessions if (week := week_start(row["ended_at"]))})
+
+            def per_session(sql: str) -> list[sqlite3.Row]:
+                return [row for session_id in session_ids for row in self.db.execute(sql, (session_id,))]
+
+            images = {row["ref"] for row in self.db.execute("SELECT ref FROM image_records WHERE project=?", (project,))}
+            images |= {row["ref"] for row in per_session("SELECT ref FROM image_records WHERE session_id=?")}
+            dreams = {row["ref"] for row in self.db.execute("SELECT ref FROM dream_records WHERE project=?", (project,))}
+            dreams |= {row["ref"] for row in per_session(
+                "SELECT ref FROM dream_records WHERE origin_session_id=?1 OR dream_session_id=?1")}
+
+            rows = self.db.execute("SELECT id, level FROM memories WHERE project=? AND level!='plan'", (project,)).fetchall()
+            rows += per_session("SELECT id, level FROM memories WHERE session_id=? AND level!='plan'")
+            for ref in images:
+                rows += self.db.execute("SELECT id, level FROM memories WHERE image_ref=?", (ref,)).fetchall()
+            for ref in dreams:
+                rows += self.db.execute("SELECT id, level FROM memories WHERE dream_ref=?", (ref,)).fetchall()
+            for week in weeks:
+                rows += self.db.execute("SELECT id, level FROM memories WHERE level='digest' AND ts=?", (week,)).fetchall()
+            levels = {row["id"]: row["level"] for row in rows}
+            contents = [row["content"] for memory_id in levels
+                        for row in self.db.execute("SELECT content FROM memories WHERE id=?", (memory_id,))]
+            vectors = [bytes(row["vector"]) for memory_id in levels
+                       for row in self.db.execute("SELECT vector FROM embeddings WHERE memory_id=?", (memory_id,))]
+
+            sources = {row["path"]: (row["session_id"], row["source_type"]) for row in self.db.execute(
+                "SELECT path, session_id, source_type FROM ingest_sources WHERE project=?", (project,))}
+            for row in per_session("SELECT path, session_id, source_type FROM ingest_sources WHERE session_id=?"):
+                sources.setdefault(row["path"], (row["session_id"], row["source_type"]))
+            for row in per_session("SELECT path, session_id FROM files WHERE session_id=?"):
+                sources.setdefault(row["path"], (row["session_id"], None))
+            for row in sessions:
+                if row["source_path"]:
+                    sources.setdefault(row["source_path"], (row["id"], None))
+
+            self._delete_memory_ids(list(levels))
+            users = self._has_users_schema()
+            for memory_id in levels if users else ():
+                self.db.execute("DELETE FROM visibility_events WHERE target=?", (f"memory:{memory_id}",))
+            if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reembed_vectors'").fetchone():
+                # A change of embedding model was under way: the vectors it had made ready for these rows go too.
+                from .readers import content_key
+                for content in set(contents):
+                    self.db.execute("DELETE FROM reembed_vectors WHERE key=?", (content_key(content),))
+            for ref in images:
+                self.db.execute("DELETE FROM image_records WHERE ref=?", (ref,))
+            for ref in dreams:
+                self.db.execute("DELETE FROM dream_records WHERE ref=?", (ref,))
+            for path in sources:
+                self.db.execute("DELETE FROM files WHERE path=?", (path,))
+                self.db.execute("DELETE FROM ingest_sources WHERE path=?", (path,))
+                self.db.execute("DELETE FROM meta WHERE key=?", (f"codex:policy:{path}",))
+                # A scan that had stopped at one of these files starts again from the beginning.
+                self.db.execute("DELETE FROM meta WHERE key LIKE '%:scan_cursor' AND value=?", (path,))
+            for session_id in session_ids:
+                self.db.execute("DELETE FROM files WHERE session_id=?", (session_id,))
+                self.db.execute("DELETE FROM ingest_sources WHERE session_id=?", (session_id,))
+                self.db.execute("DELETE FROM meta WHERE key=?", (f"codex:normalized:{session_id}",))
+                if users:
+                    self.db.execute("DELETE FROM visibility_events WHERE target=?", (f"session:{session_id}",))
+            self.db.execute("DELETE FROM sessions WHERE project=?", (project,))
+            self.db.execute("DELETE FROM aggregate_refresh WHERE level='project' AND scope=?", (project,))
+            # After the rows: deleting them is what counts the scope up.
+            if self.db.execute("DELETE FROM vector_scope_versions WHERE scope=?", (f"P:{project}",)).rowcount:
+                # The scope's count starts again if the project is ever seen again. The generation, which
+                # every forgetting advances, keeps a reader from taking an entry it cached before for the new one.
+                self.set_meta("vector_scope_generation", str(int(self.get_meta("vector_scope_generation") or 0) + 1))
+            for week in weeks:
+                self.mark_aggregate_dirty("digest", week)
+            plan_items = self.db.execute("SELECT COUNT(*) FROM plan_items WHERE project=?", (project,)).fetchone()[0]
+            if not plan_items and users:
+                self.db.execute("DELETE FROM projects WHERE key=?", (project,))
+            self._emb_cache = None
+        count = lambda level: sum(1 for found in levels.values() if found == level)  # noqa: E731
+        return {
+            "project": project, "sessions": len(session_ids), "memories": len(levels) - count("digest"),
+            "digests": count("digest"), "digest_weeks": weeks, "images": len(images), "dreams": len(dreams),
+            "plan_items_kept": plan_items, "session_ids": session_ids, "contents": contents, "vectors": vectors,
+            "sources": [{"path": path, "session_id": session_id, "source_type": source_type}
+                        for path, (session_id, source_type) in sorted(sources.items())],
+        }
+
     def _delete_memory_ids(self, ids: list[int]) -> None:
         for mid in ids:
             self.db.execute("DELETE FROM memories WHERE id=?", (mid,))
